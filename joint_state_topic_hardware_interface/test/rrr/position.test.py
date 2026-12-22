@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+import time
 import unittest
 from collections import OrderedDict
 from pathlib import Path
@@ -132,16 +133,44 @@ class TestFixture(unittest.TestCase):
             )
 
         self.node.get_logger().info("Checking final joint states...")
-        current_joint_state = self.get_current_joint_state()
-        final_values = [0.0, 0.3, 0.1]  # joint_2 and joint_3 should remain unchanged
-        assert np.allclose(
-            current_joint_state,
-            final_values,
-            atol=1e-3,
-        ), f"{current_joint_state=} != {final_values=}"
+        self.assert_final_joint_state()
+
+    def assert_final_joint_state(self):
+        final_values = [0.0, 0.3, 0.1]
+        # Allow five 50 Hz updates. Require two distinct samples after the check.
+        deadline = time.monotonic() + 0.1
+        last_stamp = self.node.get_clock().now().nanoseconds
+        matches = 0
+        self.current_joint_state = []
+        self.sample_stamp = None
+        while (remaining := deadline - time.monotonic()) > 0:
+            rclpy.spin_once(self.node, timeout_sec=remaining)
+            if time.monotonic() >= deadline:
+                break
+            if self.sample_stamp is None:
+                continue
+            stamp = self.sample_stamp
+            self.sample_stamp = None
+            if stamp <= last_stamp or stamp > self.node.get_clock().now().nanoseconds:
+                continue
+            last_stamp = stamp
+            values = self.current_joint_state
+            self.assertTrue(np.all(np.isfinite(values)), f"Invalid positions: {values}")
+            self.assertTrue(
+                np.allclose(values[1:], final_values[1:], atol=1e-3),
+                f"Unexpected motion of joint_2 or joint_3: {values}",
+            )
+            if np.allclose(values, final_values, atol=1e-3):
+                matches += 1
+            elif matches:
+                self.fail(f"Final position did not hold: {values}")
+        self.assertGreaterEqual(
+            matches, 2, f"Insufficient final samples: {self.current_joint_state}"
+        )
 
     def joint_states_callback(self, msg: JointState):
         self.current_joint_state = self.filter_joint_state_msg(msg)
+        self.sample_stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
 
     def get_current_joint_state(self) -> OrderedDict[str, float]:
         """Get the current joint state reported by ros2_control on joint_states topic."""
